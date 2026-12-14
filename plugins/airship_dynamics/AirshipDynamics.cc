@@ -495,12 +495,37 @@ void AirshipDynamics::PreUpdate(
   // 原V2实现手动施加 ballastWeightBody, 但Inertial质量不随气囊变化,
   // 导致加速度响应偏差(气囊最大514kg, 占2206kg的23%).
   // 现在改为动态惯量, 移除手动施力(避免双重计重).
+  // P8-04: 气囊质量输入钳位(有限性 + 范围), 防止异常输入让艇体质量/惯量失控
+  // 单囊上限取 SDF <ballast_mass_max>; 参数未配置或非法(<=0/非有限)时,
+  // 用与模型最大气囊质量一致的默认上限 128.5 kg(5kPa 表压, 100m³ 气囊)
+  const double ballastMassCap =
+      (std::isfinite(this->dataPtr->ballastMassMax) && this->dataPtr->ballastMassMax > 0.0)
+      ? this->dataPtr->ballastMassMax : 128.5;
+  // 钳位后的气囊质量快照, 供下方质量与惯量计算共用, 保证两者一致
+  double ballastMassSanitized[4] = {0.0, 0.0, 0.0, 0.0};
   double totalBallastMass = 0.0;
   {
     std::lock_guard<std::mutex> lock(this->dataPtr->mtx);
     for (int i = 0; i < 4; i++) {
-      totalBallastMass += this->dataPtr->ballastMass[i];
+      double mass = this->dataPtr->ballastMass[i];
+      // 非有限值(NaN/Inf)按 0 处理, 再钳位到 [0, 单囊上限]
+      if (!std::isfinite(mass)) {
+        mass = 0.0;
+      }
+      if (mass < 0.0) {
+        mass = 0.0;
+      } else if (mass > ballastMassCap) {
+        mass = ballastMassCap;
+      }
+      ballastMassSanitized[i] = mass;
+      totalBallastMass += mass;
     }
+  }
+  // 总质量再做一次上限钳位(4 个单囊上限之和), 双保险
+  if (totalBallastMass > 4.0 * ballastMassCap) {
+    totalBallastMass = 4.0 * ballastMassCap;
+  } else if (totalBallastMass < 0.0) {
+    totalBallastMass = 0.0;
   }
 
   // === P3c: 气囊质量计入 base_link 惯量 (动态更新) ===
@@ -519,13 +544,11 @@ void AirshipDynamics::PreUpdate(
     const double ballastY[4] = {8.6, 3.3, -3.3, -8.6};
     double ballastIxx = 0.0;
     double ballastIzz = 0.0;
-    {
-      std::lock_guard<std::mutex> lock(this->dataPtr->mtx);
-      for (int i = 0; i < 4; i++) {
-        double y2 = ballastY[i] * ballastY[i];
-        ballastIxx += this->dataPtr->ballastMass[i] * y2;
-        ballastIzz += this->dataPtr->ballastMass[i] * y2;
-      }
+    // 使用上方锁内取得的钳位后快照, 惯量增量与质量一致(无需重复加锁)
+    for (int i = 0; i < 4; i++) {
+      double y2 = ballastY[i] * ballastY[i];
+      ballastIxx += ballastMassSanitized[i] * y2;
+      ballastIzz += ballastMassSanitized[i] * y2;
     }
 
     auto inertialComp = _ecm.Component<components::Inertial>(this->dataPtr->linkEntity);
